@@ -25,7 +25,7 @@ Phone / PC ──app password──▶ Vercel /api/gas ──sync token──▶
 2. Replace everything in `Code.gs` with the contents of [`app-script/code.gs`](app-script/code.gs), then save.
 3. In the function list at the top, pick **`generateSyncToken`** and press **Run**. Approve the
    permissions Google asks for. Copy the token from the **Execution log**; you'll need it in step 2.
-4. Pick **`setup`** and press **Run**. This creates the `Items` sheet (red header row) and the Drive
+4. Pick **`setup`** and press **Run**. This creates the `Items` and `Replacements` sheets (red header row) and the Drive
    folder **Sheehan IT Stock Photos**. Running it again is safe.
 5. **Deploy → New deployment → Web app**. Set **Execute as: Me** and **Who has access: Anyone**,
    then **Deploy**. Copy the **Web app URL** (it ends in `/exec`).
@@ -73,6 +73,17 @@ first time that browser opens the connected app.
   Don't rename the headers or edit the `ID` column.
 - **Two people editing the same item:** only the fields each person changed are sent, so edits to
   different fields both survive. If both change the same field, the later save wins.
+- **Replacements** are kept apart from an item's note, one line each in the `Replacements` sheet.
+  Open an item that has a user and press **Replace**:
+  - *Went to another employee* changes the user and keeps the old one on record. Tick *IT was not
+    informed* for a swap nobody reported. Scanning an item that is listed under someone offers
+    Replace too.
+  - *New item* opens the scanner for the new one, gives it to the same user, and marks the old one
+    `Defective` in the `Condition` column. Until it is marked returned, it stays under that user.
+
+  If the new serial is already in stock, that item is given out instead of being added again. Editing
+  an item's User field only fixes the name; it records nothing. Fix a wrong replacement in the Google
+  Sheet: delete its line, and correct the item's User and Condition.
 - **Label photos** are uploaded to the Drive folder after the item itself. The `Photo` column links
   to the file. Other devices download a photo when someone opens the item. Deleting an item moves
   its photo to the Drive trash.
@@ -94,7 +105,7 @@ first time that browser opens the connected app.
 After pasting a newer `code.gs` into Apps Script: **Deploy → Manage deployments → Edit (pencil) →
 Version: New version → Deploy**. The URL stays the same, so Vercel needs no change.
 
-A sheet made by an older `code.gs` gets any new columns (such as `Category`) the first time the new
+A sheet made by an older `code.gs` gets any new columns (such as `Category` or `Condition`) and the `Replacements` sheet the first time the new
 version runs; existing rows are kept. While the deployed `code.gs` is older than the app, the app
 shows a warning naming the fields the sheet won't save.
 
@@ -130,4 +141,5 @@ sheet locally, put `GAS_URL`, `SYNC_TOKEN` and `APP_PASSWORD` in a `.env` file (
 | `src/lib/api.js`        | Calls `api/gas.js`; remembers the app password                        |
 | `src/stock.js`          | The stock list: offline queue, sending, checking for changes          |
 | `src/sync.js`           | The queue's rules (what is sent, in what order)                       |
+| `src/replacements.js`   | The rules for replacing an item, and the badges                       |
 | `src/photos.js`         | Label photos kept on the device (IndexedDB)                           |

@@ -2,16 +2,19 @@ import { ChevronRight, TriangleAlert, UserRound } from 'lucide-react'
 import { Badge } from './ui.jsx'
 import { CategoryBadge } from './Category.jsx'
 import { formatTime, itemName, tidyCategory } from '../storage.js'
+import { replacementBadge } from '../replacements.js'
 import { cn } from '../lib/utils.js'
 
 /**
  * One scanned item in a list. The main area opens the item; `children` holds row actions.
  * The category has a column of its own, so every row's category and name line up whatever
- * their lengths. On a phone the category sits on its own line above the name instead.
+ * their lengths. On a phone the category sits on its own line above the name instead. `latest` is
+ * latestByItem(replacements), for the Replaced and Defective badges.
  */
-export default function ScanRow({ scan, onOpen, children }) {
+export default function ScanRow({ scan, latest, onOpen, children }) {
   const name = itemName(scan)
   const category = tidyCategory(scan.category)
+  const badge = replacementBadge(scan, latest)
   const details = [scan.model, scan.color, scan.location].filter(Boolean)
 
   return (
@@ -38,6 +41,11 @@ export default function ScanRow({ scan, onOpen, children }) {
                 <Badge variant="warning">
                   <TriangleAlert aria-hidden="true" />
                   No serial number
+                </Badge>
+              )}
+              {badge && (
+                <Badge variant={badge.variant} className="max-w-full shrink whitespace-normal">
+                  {badge.text}
                 </Badge>
               )}
             </p>

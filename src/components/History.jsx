@@ -24,7 +24,7 @@ import { useToast } from '../lib/toast.js'
  * `location` is the selected location tab (a key from locationGroups, or null for All); `category`
  * the picked category (a key from categoryGroups, or null for all).
  */
-export default function History({ scans, location, onLocationChange, category, onCategoryChange, onDelete, onOpen, onScan }) {
+export default function History({ scans, latest, location, onLocationChange, category, onCategoryChange, onDelete, onOpen, onScan }) {
   const [query, setQuery] = useState('')
   const [confirm, setConfirm] = useState(null) // the scan waiting for a delete confirmation
   const toast = useToast()
@@ -168,7 +168,7 @@ export default function History({ scans, location, onLocationChange, category, o
                   </h2>
                   <Card as="ul" className="overflow-hidden">
                     {items.map((s) => (
-                      <ScanRow key={s.id} scan={s} onOpen={onOpen}>
+                      <ScanRow key={s.id} scan={s} latest={latest} onOpen={onOpen}>
                         <Button
                           variant="ghost"
                           size="icon-sm"

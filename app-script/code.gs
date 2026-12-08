@@ -10,8 +10,8 @@
  *   1. Open the Google Sheet > Extensions > Apps Script, and paste this whole file into Code.gs.
  *   2. Pick `generateSyncToken` in the function list and press Run. Copy the token from the
  *      execution log (or type your own long secret into SYNC_TOKEN below instead).
- *   3. Pick `setup` and press Run once. Approve the permissions. It creates the "Items" sheet and
- *      the Drive folder for label photos. Running it again is safe.
+ *   3. Pick `setup` and press Run once. Approve the permissions. It creates the "Items" and
+ *      "Replacements" sheets and the Drive folder for label photos. Running it again is safe.
  *   4. Deploy > New deployment > Web app. Execute as: Me. Who has access: Anyone.
  *      Copy the URL ending in /exec. In Vercel, set GAS_URL (that URL), SYNC_TOKEN and APP_PASSWORD.
  *   After pasting a newer version of this file: Deploy > Manage deployments > Edit > New version.
@@ -19,6 +19,9 @@
  * Sheet "Items": one row per item, newest at the bottom. People can read it, sort it, filter it and
  * edit cells by hand; the app picks the changes up within a minute. Columns are found by their
  * header, so they can be moved. A row typed in by hand gets an ID the next time the app loads.
+ *
+ * Sheet "Replacements": one line each time an item went to another employee or was replaced with a
+ * new one. The app only adds lines and fills in Returned; fix or delete a wrong line by hand.
  *
  * Label photos are JPEG files in the Drive folder "Sheehan IT Stock Photos". The Photo column links
  * to them. Deleting an item in the app moves its photo to the Drive trash (kept 30 days).
@@ -42,6 +45,7 @@ const SPREADSHEET_URL = '';
 
 const CONFIG = {
   ITEMS_SHEET: 'Items',
+  REPLACEMENTS_SHEET: 'Replacements',
   PHOTO_FOLDER_NAME: 'Sheehan IT Stock Photos',
   FOLDER_PROPERTY: 'PHOTO_FOLDER_ID',
   SYNC_TOKEN_PROPERTY: 'SYNC_TOKEN',
@@ -60,6 +64,7 @@ const ITEM_FIELDS = [
   ['category', 'Category'],
   ['name', 'Name'],
   ['user', 'User'],
+  ['condition', 'Condition'],
   ['model', 'Model'],
   ['color', 'Color'],
   ['location', 'Location'],
@@ -70,12 +75,35 @@ const ITEM_FIELDS = [
   ['updatedAt', 'Updated at'],
   ['id', 'ID'],
 ];
-const DATE_KEYS_ = ['scannedAt', 'updatedAt'];
-const WIDTHS_ = { serial: 150, category: 130, name: 200, user: 170, model: 140, color: 90, location: 170, note: 240, source: 80, scannedAt: 130, photo: 120, updatedAt: 130, id: 130 };
+
+/**
+ * The replacements log: an item that went to another employee, or was replaced with a new one.
+ * Names and serials are copied in, so a line still reads correctly after its item is deleted.
+ */
+const REPLACEMENT_FIELDS = [
+  ['at', 'Date'],
+  ['kind', 'Type'],
+  ['item', 'Item'],
+  ['from', 'From'],
+  ['to', 'To'],
+  ['oldSerial', 'Old serial'],
+  ['newSerial', 'New serial'],
+  ['informed', 'IT informed'],
+  ['returnedAt', 'Returned'],
+  ['itemId', 'Item ID'],
+  ['newItemId', 'New item ID'],
+  ['id', 'ID'],
+];
+/** App value <-> what the Type and IT informed columns show. */
+const KINDS_ = { swap: 'Employee swap', new: 'New item' };
+const INFORMED_ = { yes: 'Yes', no: 'No' };
+
+const DATE_KEYS_ = ['scannedAt', 'updatedAt', 'at', 'returnedAt'];
+const WIDTHS_ = { at: 130, kind: 120, item: 200, from: 170, to: 170, oldSerial: 150, newSerial: 150, informed: 90, returnedAt: 130, itemId: 130, newItemId: 130, serial: 150, category: 130, name: 200, user: 170, condition: 100, model: 140, color: 90, location: 170, note: 240, source: 80, scannedAt: 130, photo: 120, updatedAt: 130, id: 130 };
 
 /** Fields the app may set on a new item, and the ones it may change later. */
-const ADD_KEYS_ = ['serial', 'category', 'name', 'user', 'model', 'color', 'location', 'note', 'source', 'scannedAt'];
-const EDIT_KEYS_ = ['serial', 'category', 'name', 'user', 'model', 'color', 'location', 'note'];
+const ADD_KEYS_ = ['serial', 'category', 'name', 'user', 'condition', 'model', 'color', 'location', 'note', 'source', 'scannedAt'];
+const EDIT_KEYS_ = ['serial', 'category', 'name', 'user', 'condition', 'model', 'color', 'location', 'note'];
 
 /**
  * The kinds of item: the Category column's dropdown. Same list as CATEGORIES in the app
@@ -173,9 +201,10 @@ function removeSyncToken() {
     : 'Sync token removed. The app can no longer reach this sheet.');
 }
 
-/** Creates the "Items" sheet and the photo folder. Safe to run again: it never touches existing rows. */
+/** Creates the "Items" and "Replacements" sheets and the photo folder. Safe to run again: it never touches existing rows. */
 function setup() {
   const sh = itemsSheet_();
+  replacementsSheet_();
   const folder = photoFolder_();
   Logger.log('Setup complete.\nSheet: ' + spreadsheet_().getUrl() + '#gid=' + sh.getSheetId() + '\nPhotos folder: ' + folder.getUrl());
 }
@@ -185,7 +214,7 @@ function setup() {
 /* ------------------------------------------------------------------ */
 
 /**
- * Every item, plus a `version` of the whole list and the `fields` this script stores (the app
+ * Every item and replacement, plus a `version` of the whole list and the `fields` this script stores (the app
  * warns when a field it sends is missing: this Code.gs is older than the app). Rows typed into
  * the sheet by hand get an ID (and a scan time, if theirs is missing) so the app can edit them.
  */
@@ -199,12 +228,23 @@ function getItems() {
       return table_();
     });
   }
-  return { items: t.rows.map(function (r) { return itemFromRow_(t, r); }), version: version_(t), fields: EDIT_KEYS_ };
+  return answer_(t);
+}
+
+/** What the app gets after a read or a change. */
+function answer_(t) {
+  const log = replacementsTable_();
+  return {
+    items: t.rows.map(function (r) { return itemFromRow_(t, r); }),
+    replacements: log.rows.map(function (r) { return replacementFromRow_(log, r); }),
+    version: version_(t, log),
+    fields: EDIT_KEYS_,
+  };
 }
 
 /** A short hash of the list. The app asks for it every minute and reloads only when it changes. */
 function getVersion() {
-  return version_(table_());
+  return version_(table_(), replacementsTable_());
 }
 
 /**
@@ -213,7 +253,9 @@ function getVersion() {
  *   {op: 'add', id, item}     adds the item, or updates it when the ID is already there
  *   {op: 'update', id, patch} changes only the fields in `patch`; skipped when the item is gone
  *   {op: 'delete', id}        removes the row and moves its photo to the Drive trash
- * Returns { items, version, fields, skipped: [ids of changes that couldn't be applied] }.
+ *   {op: 'replace', id, entry} adds a line to the replacements log (`id` is the line's own), or changes
+ *                             the fields in `entry` when the line is there; an entry without a kind never adds one
+ * Returns { items, replacements, version, fields, skipped: [ids of changes that couldn't be applied] }.
  */
 function applyChanges(ops) {
   if (!Array.isArray(ops)) throw new Error('Send the changes as a list.');
@@ -230,12 +272,15 @@ function applyChanges(ops) {
     const added = [];
     const skipped = [];
     const trash = [];
+    const lines = [];
 
     ops.forEach(function (o) {
       const id = cleanId_(o && o.id);
       const r = id ? byId[id] : null;
       if (!id || !o) {
         skipped.push(String(o && o.id));
+      } else if (o.op === 'replace') {
+        lines.push({ id: id, entry: o.entry || {} });
       } else if (o.op === 'add') {
         if (r) {
           setFields_(t, r, o.item || {}, ADD_KEYS_, now);
@@ -268,6 +313,7 @@ function applyChanges(ops) {
     });
     appendRows_(t, added.filter(function (r) { return !r.removed; }));
     deleteRows_(t.sh, t.rows.filter(function (r) { return r.removed; }).map(function (r) { return r.rowNum; }));
+    if (lines.length) saveReplacements_(lines, now, skipped);
     SpreadsheetApp.flush();
 
     trash.forEach(function (photoId) {
@@ -278,13 +324,9 @@ function applyChanges(ops) {
       }
     });
 
-    const after = table_();
-    return {
-      items: after.rows.map(function (r) { return itemFromRow_(after, r); }),
-      version: version_(after),
-      fields: EDIT_KEYS_,
-      skipped: skipped,
-    };
+    const out = answer_(table_());
+    out.skipped = skipped;
+    return out;
   });
 }
 
@@ -361,40 +403,72 @@ function syncToken_() {
     String(PropertiesService.getScriptProperties().getProperty(CONFIG.SYNC_TOKEN_PROPERTY) || '').trim();
 }
 
+let lockHeld_ = false; // by this request
+
+/** Runs `fn` while no other request does the same. Can be used inside itself. */
 function withLock_(fn) {
+  if (lockHeld_) return fn();
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
+  lockHeld_ = true;
   try {
     return fn();
   } finally {
+    lockHeld_ = false;
     lock.releaseLock();
   }
 }
 
+function itemsSheet_() {
+  const sh = dataSheet_(CONFIG.ITEMS_SHEET, ITEM_FIELDS);
+  refreshCategoryRule_(sh);
+  return sh;
+}
+
+function replacementsSheet_() {
+  return dataSheet_(CONFIG.REPLACEMENTS_SHEET, REPLACEMENT_FIELDS);
+}
+
+/** A sheet that has all its columns. Two phones can find it incomplete at once, so only one fixes it. */
+function dataSheet_(name, fields) {
+  const sh = spreadsheet_().getSheetByName(name);
+  if (sh) {
+    const headers = headerRow_(sh);
+    if (fields.every(function (f) { return headers.indexOf(f[1]) !== -1; })) return sh;
+  }
+  return withLock_(function () {
+    SpreadsheetApp.flush();
+    const ready = prepareSheet_(name, fields);
+    SpreadsheetApp.flush();
+    return ready;
+  });
+}
+
 /**
- * The "Items" sheet, created with a red header row the first time. A column the sheet is missing
+ * The sheet called `name`, created with a red header row the first time. A column the sheet is missing
  * (it was made by an older version of this script) is added after the column it follows here,
  * e.g. Category after Serial number. Columns are found by their header, so moving them is fine.
  */
-function itemsSheet_() {
+function prepareSheet_(name, fields) {
   const ss = spreadsheet_();
-  let sh = ss.getSheetByName(CONFIG.ITEMS_SHEET);
-  if (!sh) sh = ss.insertSheet(CONFIG.ITEMS_SHEET);
+  let sh = ss.getSheetByName(name);
+  // Last, so a new sheet doesn't push the ones people use out of place.
+  if (!sh) sh = ss.insertSheet(name, ss.getSheets().length);
 
   if (sh.getLastRow() === 0) {
-    writeHeaders_(sh, 1, ITEM_FIELDS);
+    writeHeaders_(sh, 1, fields);
     sh.setFrozenRows(1);
-    formatColumns_(sh, ITEM_FIELDS.map(function (f, i) { return { key: f[0], col: i + 1 }; }), 2, Math.max(sh.getMaxRows() - 1, 1));
-    ITEM_FIELDS.forEach(function (f, i) { sh.setColumnWidth(i + 1, WIDTHS_[f[0]] || 120); });
+    formatColumns_(sh, fields.map(function (f, i) { return { key: f[0], col: i + 1 }; }), 2, Math.max(sh.getMaxRows() - 1, 1));
+    fields.forEach(function (f, i) { sh.setColumnWidth(i + 1, WIDTHS_[f[0]] || 120); });
     return sh;
   }
 
-  ITEM_FIELDS.forEach(function (f, i) {
+  fields.forEach(function (f, i) {
     const headers = headerRow_(sh);
     if (headers.indexOf(f[1]) !== -1) return;
     // After the nearest earlier column the sheet has; first when it has none of them.
     let after = 0;
-    for (let j = i - 1; j >= 0 && !after; j--) after = headers.indexOf(ITEM_FIELDS[j][1]) + 1;
+    for (let j = i - 1; j >= 0 && !after; j--) after = headers.indexOf(fields[j][1]) + 1;
     if (after) sh.insertColumnAfter(after);
     else sh.insertColumnBefore(1);
     const col = after + 1;
@@ -404,7 +478,6 @@ function itemsSheet_() {
     formatColumns_(sh, [{ key: f[0], col: col }], 2, Math.max(sh.getMaxRows() - 1, 1));
     sh.setColumnWidth(col, WIDTHS_[f[0]] || 120);
   });
-  refreshCategoryRule_(sh);
   return sh;
 }
 
@@ -432,7 +505,7 @@ function writeHeaders_(sh, firstCol, fields) {
 }
 
 /**
- * Text columns stay plain text (so a serial like 00123 keeps its zeros); the two times are dates.
+ * Text columns stay plain text (so a serial like 00123 keeps its zeros); times are dates.
  * Category gets a dropdown of CATEGORIES_.
  */
 function formatColumns_(sh, cols, firstRow, numRows) {
@@ -458,15 +531,17 @@ function headerRow_(sh) {
   return sh.getRange(1, 1, 1, width).getValues()[0].map(function (h) { return String(h).trim(); });
 }
 
+function table_() { return readTable_(itemsSheet_(), ITEM_FIELDS); }
+function replacementsTable_() { return readTable_(replacementsSheet_(), REPLACEMENT_FIELDS); }
+
 /**
- * Reads the sheet: { sh, col: {key: 0-based column}, width, rows: [{rowNum, values, formulas}] }.
+ * Reads a sheet: { sh, fields, col: {key: 0-based column}, width, rows: [{rowNum, values, formulas}] }.
  * Rows where every app column is blank are left out.
  */
-function table_() {
-  const sh = itemsSheet_();
+function readTable_(sh, fields) {
   const headers = headerRow_(sh);
   const col = {};
-  ITEM_FIELDS.forEach(function (f) { col[f[0]] = headers.indexOf(f[1]); });
+  fields.forEach(function (f) { col[f[0]] = headers.indexOf(f[1]); });
   const width = headers.length;
   const count = sh.getLastRow() - 1;
   const rows = [];
@@ -476,11 +551,11 @@ function table_() {
     const formulas = range.getFormulas();
     values.forEach(function (v, i) {
       const row = { rowNum: i + 2, values: v, formulas: formulas[i] };
-      const blank = ITEM_FIELDS.every(function (f) { return v[col[f[0]]] === '' || v[col[f[0]]] === null; });
+      const blank = fields.every(function (f) { return v[col[f[0]]] === '' || v[col[f[0]]] === null; });
       if (!blank) rows.push(row);
     });
   }
-  return { sh: sh, col: col, width: width, rows: rows };
+  return { sh: sh, fields: fields, col: col, width: width, rows: rows };
 }
 
 function cell_(t, r, key) {
@@ -528,7 +603,7 @@ function appendRows_(t, rows) {
   const end = start + rows.length - 1;
   if (sh.getMaxRows() < end) sh.insertRowsAfter(sh.getMaxRows(), end - sh.getMaxRows());
   // New rows get the column formats first, so values like 00123 aren't turned into numbers.
-  formatColumns_(sh, ITEM_FIELDS.map(function (f) { return { key: f[0], col: t.col[f[0]] + 1 }; }), start, rows.length);
+  formatColumns_(sh, t.fields.map(function (f) { return { key: f[0], col: t.col[f[0]] + 1 }; }), start, rows.length);
   sh.getRange(start, 1, rows.length, t.width).setValues(rows.map(rowOut_));
 }
 
@@ -583,12 +658,14 @@ function itemFromRow_(t, r) {
   return item;
 }
 
-/** Version of the list: changes on any edit, including edits typed into the sheet. */
-function version_(t) {
-  return hash_(t.rows.map(function (r) {
-    return ITEM_FIELDS.map(function (f) {
-      const v = cell_(t, r, f[0]);
-      return v instanceof Date ? v.getTime() : v;
+/** Version of the list and the log: changes on any edit, including edits typed into the sheet. */
+function version_(items, log) {
+  return hash_([items, log].map(function (t) {
+    return t.rows.map(function (r) {
+      return t.fields.map(function (f) {
+        const v = cell_(t, r, f[0]);
+        return v instanceof Date ? v.getTime() : v;
+      });
     });
   }));
 }
@@ -633,6 +710,51 @@ function cleanId_(v) {
 
 function newId_() {
   return 'h' + Utilities.getUuid().replace(/-/g, '').slice(0, 15);
+}
+
+/* ---------- The "Replacements" sheet ---------- */
+
+/** Writes log lines, each { id, entry }: changes the line with that ID, else adds it. */
+function saveReplacements_(lines, now, skipped) {
+  const t = replacementsTable_();
+  const byId = {};
+  t.rows.forEach(function (r) { byId[text_(cell_(t, r, 'id'))] = r; });
+  const added = [];
+
+  lines.forEach(function (l) {
+    let r = byId[l.id];
+    if (!r) {
+      // Only part of a line, e.g. its Returned date, and someone deleted the line from the sheet.
+      if (!l.entry.kind) return skipped.push(l.id);
+      r = byId[l.id] = { values: blankRow_(t.width), formulas: [], isNew: true };
+      setCell_(t, r, 'id', l.id);
+      added.push(r);
+    }
+    t.fields.forEach(function (f) {
+      const key = f[0];
+      if (key === 'id' || !Object.prototype.hasOwnProperty.call(l.entry, key)) return;
+      const v = String(l.entry[key] === null || l.entry[key] === undefined ? '' : l.entry[key]).trim().slice(0, 500);
+      setCell_(t, r, key,
+        key === 'at' ? parseDate_(v) || now
+        : key === 'returnedAt' ? parseDate_(v) || ''
+        : key === 'kind' ? KINDS_[v] || v
+        : key === 'informed' ? INFORMED_[v] || v
+        : v);
+    });
+  });
+
+  t.rows.forEach(function (r) {
+    if (r.dirty) t.sh.getRange(r.rowNum, 1, 1, t.width).setValues([rowOut_(r)]);
+  });
+  appendRows_(t, added);
+}
+
+function replacementFromRow_(t, r) {
+  const entry = {};
+  t.fields.forEach(function (f) { entry[f[0]] = DATE_KEYS_.indexOf(f[0]) >= 0 ? isoOrEmpty_(cell_(t, r, f[0])) : text_(cell_(t, r, f[0])); });
+  entry.kind = entry.kind.toLowerCase() === KINDS_.new.toLowerCase() ? 'new' : 'swap';
+  entry.informed = entry.informed.toLowerCase() === 'no' ? 'no' : 'yes';
+  return entry;
 }
 
 /* ---------- Photos in Drive ---------- */

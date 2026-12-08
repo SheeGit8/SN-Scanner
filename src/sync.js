@@ -11,6 +11,8 @@
  *   { op: 'update', id, patch }  changed fields only, so two people editing different fields don't clash
  *   { op: 'delete', id }
  *   { op: 'photo',  id }         upload the label photo stored on this device for item `id`
+ *   { op: 'replace', id, entry } a line in the replacements log (see replacements.js). `id` is the line's
+ *                                own. An entry without a `kind` changes the line that is there.
  * Every op can be sent twice without harm, which makes retries safe. After a send, only the ops
  * with the keys that were sent leave the outbox. Folding a new change into a queued op gives it
  * the new change's key, so a fold into an op that is being sent (by this tab or another one) is
@@ -19,7 +21,7 @@
 import { itemName } from './storage.js'
 
 /** Fields the sheet stores for an item (see ITEM_FIELDS in code.gs). */
-const SHEET_FIELDS = ['serial', 'category', 'name', 'user', 'model', 'color', 'location', 'note', 'source', 'scannedAt']
+const SHEET_FIELDS = ['serial', 'category', 'name', 'user', 'condition', 'model', 'color', 'location', 'note', 'source', 'scannedAt']
 
 /** The part of a scan record that goes to the sheet. Older records keep their name in `type`. */
 export function itemForSheet(scan) {
@@ -46,6 +48,17 @@ export function applyOps(items, ops) {
     }
   }
   return list
+}
+
+/** The replacements log with the queued lines applied. Other ops don't touch it. */
+export function applyReplacements(list, ops) {
+  let out = list
+  for (const { op, id, entry } of ops) {
+    if (op !== 'replace') continue
+    if (out.some((e) => e.id === id)) out = out.map((e) => (e.id === id ? { ...e, ...entry } : e))
+    else if (entry.kind) out = [...out, entry]
+  }
+  return out
 }
 
 /** Adds `op` to the outbox, folding an update into the item's last queued add or update. */

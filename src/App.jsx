@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { MobileNav, Sidebar } from './components/Sidebar.jsx'
 import Dashboard from './components/Home.jsx'
 import Scanner from './components/Scanner.jsx'
@@ -6,10 +6,12 @@ import PhotoCapture from './components/PhotoCapture.jsx'
 import History from './components/History.jsx'
 import Spreadsheet from './components/Spreadsheet.jsx'
 import ItemDrawer from './components/ItemDrawer.jsx'
+import ReplaceDialog, { OLD_SCRIPT_TEXT } from './components/ReplaceDialog.jsx'
 import { FirstLoad } from './components/SyncStatus.jsx'
 import LoginScreen from './components/Login.jsx'
 import { ConfirmDialog, ToastProvider } from './components/ui.jsx'
-import { categoryKey, locationKey, makeId } from './storage.js'
+import { categoryKey, itemName, locationKey, makeId } from './storage.js'
+import { canReplaceItem, latestByItem, repairChange, returnChange, swapChange } from './replacements.js'
 import { stock, useStock } from './stock.js'
 import { DRAFT_PAGES, drafts } from './drafts.js'
 import { isRemote } from './lib/api.js'
@@ -18,6 +20,26 @@ import { useToast } from './lib/toast.js'
 import { cn } from './lib/utils.js'
 
 const VIEWS = ['home', 'scanner', 'photo', 'history', 'sheet']
+
+// The item being replaced with a new one, while the Scanner waits for that new one. Kept for this tab,
+// so a refresh doesn't lose it. Once the new item's form is open, the scanner's draft holds it too.
+const REPLACING_KEY = 'it-stock-replacing-v1'
+const draftReplacing = () => drafts.load('scanner')?.pending.replacingId ?? null
+function storedReplacing() {
+  try {
+    return sessionStorage.getItem(REPLACING_KEY)
+  } catch {
+    return null
+  }
+}
+function storeReplacing(id) {
+  try {
+    if (id) sessionStorage.setItem(REPLACING_KEY, id)
+    else sessionStorage.removeItem(REPLACING_KEY)
+  } catch {
+    /* blocked: it just won't survive a refresh */
+  }
+}
 
 const viewFromHash = () => {
   const v = window.location.hash.replace('#', '')
@@ -41,7 +63,12 @@ function Gate() {
 function Shell() {
   const [view, setViewState] = useState(viewFromHash)
   const snap = useStock()
-  const { scans } = snap
+  const { scans, replacements, canReplace } = snap
+  const latest = useMemo(() => latestByItem(replacements), [replacements])
+  const [replaceOpen, setReplaceOpen] = useState(null) // the Replace dialog: { id, start }
+  const [replacingId, setReplacingId] = useState(() => draftReplacing() ?? (viewFromHash() === 'scanner' ? storedReplacing() : null))
+  // Item details reload their fields after a replacement, so the old user can't be saved back.
+  const [drawerRev, setDrawerRev] = useState(0)
   const [selectedId, setSelectedId] = useState(null)
   const [navOpen, setNavOpen] = useState(false)
   const [sheetFocus, setSheetFocus] = useState(null)
@@ -69,6 +96,8 @@ function Shell() {
   useEffect(() => {
     const onHash = () => {
       setViewState(viewFromHash())
+      // Leaving the Scanner ends a replacement, so a later scan isn't taken for the new item.
+      if (viewFromHash() !== 'scanner') setReplacingId(draftReplacing())
       setNavOpen(false)
       window.scrollTo({ top: 0 })
       // Move focus to the new page for keyboard and screen reader users.
@@ -89,6 +118,17 @@ function Shell() {
     window.location.hash = next === 'home' ? '' : next
   }
 
+  useEffect(() => storeReplacing(replacingId), [replacingId])
+
+  /** Saves a change from replacements.js. False (after saying why) when the sheet can't store it. */
+  const saveReplacement = (change) => {
+    const saved = stock.replace(change)
+    if (saved) setDrawerRev((n) => n + 1)
+    else toast(OLD_SCRIPT_TEXT, { type: 'error' })
+    return saved
+  }
+  const labelOf = (item) => item.serial || itemName(item) || 'the item'
+
   const addScan = (scan) => stock.add(scan)
   const updateScan = (id, patch) => stock.update(id, patch)
   const deleteScans = (ids) => {
@@ -102,6 +142,7 @@ function Shell() {
       category: '',
       name: '',
       user: '',
+      condition: '',
       model: '',
       color: '',
       location: '',
@@ -129,6 +170,10 @@ function Shell() {
   }
 
   const selected = scans.find((s) => s.id === selectedId) ?? null
+  // Both go away by themselves when someone else replaces or deletes the item meanwhile.
+  const replaceable = (id) => scans.find((s) => s.id === id && canReplaceItem(s)) ?? null
+  const toReplace = replaceable(replaceOpen?.id)
+  const replacing = replaceable(replacingId)
   // Until the sheet's list has loaded once on this device, the list screens wait for it. Scanning works.
   const waiting = snap.mode === 'remote' && !snap.loaded && !['scanner', 'photo'].includes(view)
   const isSheet = view === 'sheet' && !waiting
@@ -137,13 +182,25 @@ function Shell() {
   if (waiting) {
     content = <FirstLoad snap={snap} />
   } else if (view === 'scanner') {
-    content = <Scanner scans={scans} onSave={addScan} onHistory={() => setView('history')} />
+    content = (
+      <Scanner
+        scans={scans}
+        replacing={replacing}
+        paused={!!selected || !!toReplace}
+        onSave={addScan}
+        onReplace={saveReplacement}
+        onSwap={(item, start) => setReplaceOpen({ id: item.id, start })}
+        onCancelReplace={() => setReplacingId(null)}
+        onHistory={() => setView('history')}
+      />
+    )
   } else if (view === 'photo') {
     content = <PhotoCapture scans={scans} onSave={addScan} onHistory={() => setView('history')} />
   } else if (view === 'history') {
     content = (
       <History
         scans={scans}
+        latest={latest}
         location={location}
         onLocationChange={setLocation}
         category={category}
@@ -173,6 +230,7 @@ function Shell() {
     content = (
       <Dashboard
         scans={scans}
+        latest={latest}
         onScan={() => setView('scanner')}
         onPhoto={() => setView('photo')}
         onSheet={() => setView('sheet')}
@@ -249,12 +307,38 @@ function Shell() {
 
       {selected && (
         <ItemDrawer
-          key={selected.id}
+          key={`${selected.id}-${drawerRev}`}
           scan={selected}
+          replacements={replacements}
+          canReplace={canReplace}
+          onReplace={(item) => setReplaceOpen({ id: item.id })}
+          onReturned={(item) => saveReplacement(returnChange(item, replacements)) && toast(`${labelOf(item)} is back with IT.`)}
+          onRepaired={(item) => saveReplacement(repairChange(item)) && toast(`${labelOf(item)} is no longer marked Defective.`)}
           onClose={() => setSelectedId(null)}
           onUpdate={updateScan}
           onDelete={(id) => deleteScans([id])}
           onShowInSheet={openInSheet}
+        />
+      )}
+
+      {toReplace && (
+        <ReplaceDialog
+          key={toReplace.id}
+          item={toReplace}
+          start={replaceOpen.start}
+          canReplace={canReplace}
+          onClose={() => setReplaceOpen(null)}
+          onSwap={(answer) => {
+            if (!saveReplacement(swapChange(toReplace, answer))) return
+            setReplaceOpen(null)
+            toast(`${labelOf(toReplace)} is now listed under ${answer.to.trim()}.`)
+          }}
+          onNewItem={() => {
+            setReplaceOpen(null)
+            setSelectedId(null)
+            setReplacingId(toReplace.id)
+            setView('scanner')
+          }}
         />
       )}
 

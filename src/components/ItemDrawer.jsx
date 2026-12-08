@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Camera, Check, ImageIcon, ImageOff, Keyboard, Sheet, Trash2 } from 'lucide-react'
-import { Button, ConfirmDialog, Dialog, Field, Input, Skeleton } from './ui.jsx'
+import { ArrowRightLeft, Camera, Check, ImageIcon, ImageOff, Keyboard, PackageCheck, Sheet, Trash2, Wrench } from 'lucide-react'
+import { Badge, Button, ConfirmDialog, Dialog, Field, Input, Skeleton } from './ui.jsx'
 import PhotoView from './PhotoView.jsx'
 import { CategorySelect } from './Category.jsx'
+import { OLD_SCRIPT_TEXT } from './ReplaceDialog.jsx'
 import { formatDate, formatTime, itemName, tidyCategory } from '../storage.js'
+import { canReplaceItem, describeReplacement, isDefective, itemReplacements, latestByItem, replacementBadge } from '../replacements.js'
 import { getPhoto, savePhoto } from '../photos.js'
 import { useToast } from '../lib/toast.js'
 import { call, deletedFrom, isRemote } from '../lib/api.js'
@@ -18,6 +20,8 @@ const FIELDS = [
   { key: 'location', label: 'Location', placeholder: 'e.g. Stockroom B, shelf 3', wide: true },
   { key: 'note', label: 'Note', placeholder: 'e.g. Charger missing', wide: true },
 ]
+
+const REPLACE_HINT = 'Went to someone else? Use Replace, so the old user is kept.'
 
 const SOURCES = {
   camera: { icon: Camera, label: 'Read by camera' },
@@ -62,7 +66,59 @@ const initialValues = (scan) =>
     FIELDS.map(({ key }) => [key, key === 'name' ? itemName(scan) : key === 'category' ? tidyCategory(scan.category) : (scan[key] ?? '')]),
   )
 
-export default function ItemDrawer({ scan, onClose, onUpdate, onDelete, onShowInSheet }) {
+/** Replace, Mark returned or Mark repaired, whichever fits the item, and its replacements so far. */
+function Replacements({ scan, replacements, canReplace, onReplace, onReturned, onRepaired }) {
+  const badge = replacementBadge(scan, latestByItem(replacements))
+  const lines = itemReplacements(scan.id, replacements)
+  const action = canReplaceItem(scan)
+    ? { icon: ArrowRightLeft, label: 'Replace', run: onReplace }
+    : !isDefective(scan)
+      ? null
+      : scan.user?.trim()
+        ? { icon: PackageCheck, label: 'Mark returned', run: onReturned }
+        : { icon: Wrench, label: 'Mark repaired', run: onRepaired }
+  if (!action && !lines.length) return null
+
+  return (
+    <section aria-labelledby="item-replacements" className="grid gap-3 rounded-lg border px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id="item-replacements" className="text-sm font-medium">
+          Replacements
+        </h3>
+        {action && (
+          <Button variant="outline" size="sm" onClick={action.run} disabled={!canReplace}>
+            <action.icon aria-hidden="true" />
+            {action.label}
+          </Button>
+        )}
+      </div>
+      {action && !canReplace && <p className="text-xs text-muted-foreground">{OLD_SCRIPT_TEXT}</p>}
+      {badge && (
+        <Badge variant={badge.variant} className="max-w-full shrink whitespace-normal">
+          {badge.text}
+        </Badge>
+      )}
+      {lines.length > 0 && (
+        <ul className="grid gap-2 border-t pt-3">
+          {lines.map((e, i) => {
+            const { title, detail, warn } = describeReplacement(e, scan.id)
+            return (
+              <li key={e.id || i} className="grid gap-0.5 text-sm">
+                <span className="break-words">{title}</span>
+                <span className="text-xs text-muted-foreground">
+                  {e.at && `${formatDate(e.at)} · `}
+                  <span className={warn ? 'font-medium text-warning' : undefined}>{detail}</span>
+                </span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+export default function ItemDrawer({ scan, replacements, canReplace, onClose, onUpdate, onReplace, onReturned, onRepaired, onDelete, onShowInSheet }) {
   const [values, setValues] = useState(() => initialValues(scan))
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [leaving, setLeaving] = useState(null) // the action waiting on "Discard unsaved changes?"
@@ -75,6 +131,13 @@ export default function ItemDrawer({ scan, onClose, onUpdate, onDelete, onShowIn
 
   /** Runs `action` now, or after the user agrees to drop their unsaved edits. */
   const guard = (action) => (dirty ? setLeaving(() => action) : action())
+
+  /** For the replacement buttons: drops unsaved edits (after asking), then runs `action` on the item. */
+  const onItem = (action) => () =>
+    guard(() => {
+      setValues(original)
+      action(scan)
+    })
 
   function save(e) {
     e.preventDefault()
@@ -134,9 +197,18 @@ export default function ItemDrawer({ scan, onClose, onUpdate, onDelete, onShowIn
               <Skeleton className="h-56 w-full rounded-lg" />
             ))}
 
+          <Replacements
+            scan={scan}
+            replacements={replacements}
+            canReplace={canReplace}
+            onReplace={onItem(onReplace)}
+            onReturned={onItem(onReturned)}
+            onRepaired={onItem(onRepaired)}
+          />
+
           <div className="grid gap-4 sm:grid-cols-2">
             {FIELDS.map(({ key, label: fieldLabel, placeholder, hint, mono, wide, select }) => (
-              <Field key={key} id={`item-${key}`} label={fieldLabel} hint={hint} className={wide ? 'sm:col-span-2' : undefined}>
+              <Field key={key} id={`item-${key}`} label={fieldLabel} hint={key === 'user' && canReplaceItem(scan) ? REPLACE_HINT : hint} className={wide ? 'sm:col-span-2' : undefined}>
                 {(p) =>
                   select ? (
                     <CategorySelect {...p} value={values[key]} onChange={(v) => setValues((cur) => ({ ...cur, [key]: v }))} />
