@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { applyOps, itemForSheet, queueOp, removeSent, sortNewestFirst, takeBatch } from './sync.js'
+import { applyOps, applyReplacements, itemForSheet, queueOp, removeSent, sortNewestFirst, takeBatch } from './sync.js'
 
 const item = (id, extra = {}) => ({ id, serial: `S${id}`, name: `Item ${id}`, scannedAt: `2026-11-2${id}T00:00:00.000Z`, ...extra })
 
@@ -42,6 +42,19 @@ describe('applyOps', () => {
     ]
     const once = applyOps([item('1'), item('2')], ops)
     expect(applyOps(once, ops)).toEqual(once)
+  })
+})
+
+describe('applyReplacements', () => {
+  const entry = { id: 'r1', kind: 'new', from: 'Ana', returnedAt: '' }
+  const add = { op: 'replace', id: 'r1', entry }
+
+  it('adds a line once, however often it is sent', () => expect(applyReplacements([], [add, add])).toEqual([entry]))
+
+  it('changes a line that is there, and never makes one from a partial entry', () => {
+    const returned = { op: 'replace', id: 'r1', entry: { id: 'r1', returnedAt: 'now' } }
+    expect(applyReplacements([entry], [returned])).toEqual([{ ...entry, returnedAt: 'now' }])
+    expect(applyReplacements([], [returned])).toEqual([])
   })
 })
 
@@ -125,6 +138,7 @@ describe('itemForSheet', () => {
       category: '',
       name: 'Monitor',
       user: '',
+      condition: '',
       model: '',
       color: '',
       location: '',

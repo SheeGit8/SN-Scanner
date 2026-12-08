@@ -55,7 +55,7 @@ function GroupCard({ id, title, groups, onPick, describe, icon, color }) {
 }
 
 /** `onLocation(key)` and `onCategory(key)` open History on that location's tab or category. */
-export default function Dashboard({ scans, onScan, onPhoto, onSheet, onHistory, onLocation, onCategory, onOpen }) {
+export default function Dashboard({ scans, latest: latestReplacements, onScan, onPhoto, onSheet, onHistory, onLocation, onCategory, onOpen }) {
   const now = new Date()
   const todayCount = scans.filter((s) => isSameDay(new Date(s.scannedAt), now)).length
   const weekCount = scans.filter((s) => now.getTime() - new Date(s.scannedAt).getTime() < WEEK_MS).length
@@ -141,7 +141,7 @@ export default function Dashboard({ scans, onScan, onPhoto, onSheet, onHistory, 
             </div>
             <ul>
               {scans.slice(0, 6).map((s) => (
-                <ScanRow key={s.id} scan={s} onOpen={onOpen} />
+                <ScanRow key={s.id} scan={s} latest={latestReplacements} onOpen={onOpen} />
               ))}
             </ul>
           </Card>

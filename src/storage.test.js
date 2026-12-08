@@ -10,33 +10,34 @@ describe('itemName', () => {
 
 describe('csvRow', () => {
   it('has the expected header', () =>
-    expect(CSV_HEADER).toEqual(['Serial number', 'Category', 'Name', 'User', 'Model', 'Color', 'Location', 'Note', 'Method', 'Scanned at']))
+    expect(CSV_HEADER).toEqual(['Serial number', 'Category', 'Name', 'User', 'Condition', 'Model', 'Color', 'Location', 'Note', 'Method', 'Scanned at']))
 
   it('maps a new record', () => {
     const row = csvRow({
-      serial: '1', category: 'Monitor', name: 'Dell', user: 'Ana Reyes', model: '5420', color: 'Black', location: 'B', note: '',
+      serial: '1', category: 'Monitor', name: 'Dell', user: 'Ana Reyes', condition: 'Defective', model: '5420', color: 'Black', location: 'B', note: '',
       source: 'camera', scannedAt: '2026-11-21T10:00:00Z',
     })
-    expect(row.slice(0, 9)).toEqual(['1', 'Monitor', 'Dell', 'Ana Reyes', '5420', 'Black', 'B', '', 'Camera'])
+    expect(row.slice(0, 10)).toEqual(['1', 'Monitor', 'Dell', 'Ana Reyes', 'Defective', '5420', 'Black', 'B', '', 'Camera'])
   })
 
   it('leaves User and Category blank for records saved before they existed', () => {
     const row = csvRow({ serial: '2', name: 'Dell', model: '5420', source: 'manual', scannedAt: '2026-11-21T10:00:00Z' })
     expect(row[1]).toBe('')
     expect(row[3]).toBe('')
-    expect(row[4]).toBe('5420')
+    expect(row[4]).toBe('')
+    expect(row[5]).toBe('5420')
   })
 
   it('maps a legacy record without blanks for name', () => {
     const row = csvRow({ serial: '2', type: 'Monitor', source: 'manual', scannedAt: '2026-11-21T10:00:00Z' })
     expect(row[2]).toBe('Monitor')
-    expect(row[4]).toBe('')
-    expect(row[8]).toBe('Typed')
+    expect(row[5]).toBe('')
+    expect(row[9]).toBe('Typed')
   })
 
   it('labels a photo record', () => {
     const row = csvRow({ serial: '3', name: 'HP', source: 'photo', hasPhoto: true, scannedAt: '2026-11-21T10:00:00Z' })
-    expect(row[8]).toBe('Photo')
+    expect(row[9]).toBe('Photo')
   })
 
   it('writes a category in the list’s spelling', () =>
@@ -48,6 +49,9 @@ describe('searchValues', () => {
     expect(searchValues({ serial: '1', name: 'Dell', user: 'Ana Reyes' })).toContain('Ana Reyes'))
 
   it('uses the legacy type as the name', () => expect(searchValues({ type: 'Monitor' })).toContain('Monitor'))
+
+  it('includes the condition, so defective items can be found', () =>
+    expect(searchValues({ condition: 'Defective' })).toContain('Defective'))
 
   it('includes the category', () => expect(searchValues({ category: 'RAM' })).toContain('RAM'))
 })

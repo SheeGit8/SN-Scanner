@@ -79,7 +79,7 @@ export const itemName = (scan) => scan.name || scan.type || ''
 export const methodLabel = (scan) => ({ camera: 'Camera', photo: 'Photo' })[scan.source] ?? 'Typed'
 
 /** The text fields a search or filter looks in. `user` is the person who uses the item. */
-export const searchValues = (s) => [s.serial, s.category, itemName(s), s.user, s.model, s.color, s.location, s.note]
+export const searchValues = (s) => [s.serial, s.category, itemName(s), s.user, s.condition, s.model, s.color, s.location, s.note]
 
 const tidy = (text) => String(text ?? '').trim().replace(/\s+/g, ' ')
 const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
@@ -180,7 +180,7 @@ export function categoryGroups(scans) {
 /** The scans in one category (a key from categoryGroups), or all of them for null. */
 export const inCategory = (scans, key) => (key == null ? scans : scans.filter((s) => categoryKey(s.category) === key))
 
-export const CSV_HEADER = ['Serial number', 'Category', 'Name', 'User', 'Model', 'Color', 'Location', 'Note', 'Method', 'Scanned at']
+export const CSV_HEADER = ['Serial number', 'Category', 'Name', 'User', 'Condition', 'Model', 'Color', 'Location', 'Note', 'Method', 'Scanned at']
 
 export function csvRow(s) {
   return [
@@ -188,6 +188,7 @@ export function csvRow(s) {
     tidyCategory(s.category),
     itemName(s),
     s.user ?? '',
+    s.condition ?? '',
     s.model ?? '',
     s.color ?? '',
     s.location ?? '',

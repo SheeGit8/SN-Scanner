@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { EDIT_KEYS, createLocalStock, createStockSync } from './stock.js'
+import { newItemChange, returnChange, swapChange } from './replacements.js'
 
 /** localStorage stand-in. */
 function memoryStorage(initial = {}) {
@@ -16,10 +17,13 @@ const err = (message, extra) => Object.assign(new Error(message), extra)
 
 /**
  * A stand-in for code.gs with the same rules: adds replace, updates skip missing rows, deletes are
- * quiet. `fields` is what it says it stores; an older Code.gs said nothing.
+ * quiet. `fields` is what it says it stores; an older Code.gs said nothing. With `log: false` it is
+ * a Code.gs from before replacements: it has no log and ignores the lines it is sent.
  */
-function fakeSheet({ fields = EDIT_KEYS } = {}) {
+function fakeSheet({ fields = EDIT_KEYS, log = true } = {}) {
   const rows = new Map()
+  const lines = new Map()
+  const extra = () => (log ? { fields, replacements: [...lines.values()] } : { fields })
   let version = 1
   let fail = null
   const calls = []
@@ -27,16 +31,17 @@ function fakeSheet({ fields = EDIT_KEYS } = {}) {
   async function api(fn, ...args) {
     calls.push(fn)
     if (fail) throw fail
-    if (fn === 'getItems') return { items: list(), version: String(version), fields }
+    if (fn === 'getItems') return { items: list(), version: String(version), ...extra() }
     if (fn === 'getVersion') return String(version)
     if (fn === 'applyChanges') {
       for (const o of args[0]) {
         if (o.op === 'add') rows.set(o.id, { ...rows.get(o.id), ...o.item, id: o.id, hasPhoto: rows.get(o.id)?.hasPhoto ?? false })
         else if (o.op === 'update' && rows.has(o.id)) rows.set(o.id, { ...rows.get(o.id), ...o.patch })
         else if (o.op === 'delete') rows.delete(o.id)
+        else if (o.op === 'replace' && log && (lines.has(o.id) || o.entry.kind)) lines.set(o.id, { ...lines.get(o.id), ...o.entry })
       }
       version++
-      return { items: list(), version: String(version), fields, skipped: [] }
+      return { items: list(), version: String(version), ...extra(), skipped: [] }
     }
     if (fn === 'uploadPhoto') {
       const row = rows.get(args[0].id)
@@ -49,6 +54,7 @@ function fakeSheet({ fields = EDIT_KEYS } = {}) {
   }
   return {
     rows,
+    lines,
     calls,
     api: vi.fn(api),
     fail: (e) => (fail = e),
@@ -234,7 +240,7 @@ describe('createStockSync', () => {
     stock.update('o1', { category: 'RAM' })
     await stock.sync()
     expect(notices).toHaveLength(1)
-    expect(notices[0][0]).toMatch(/Code\.gs is older than this app, so Category isn’t saved in the sheet\./)
+    expect(notices[0][0]).toMatch(/Code\.gs is older than this app, so Category and Condition aren’t saved in the sheet\./)
     expect(notices[0][1]).toBe('error')
 
     // A Code.gs that stores every field the app sends: no notice.
@@ -360,6 +366,75 @@ describe('createStockSync', () => {
     expect([...sheet.rows.keys()]).toEqual(['j1', 'j2'])
     expect(sheet.rows.get('j1').name).toBe('Monitor')
     expect(sheet.rows.get('j2').photoId).toBe('photo-j2')
+  })
+})
+
+describe('replacements', () => {
+  const meta = { id: 'log1', at: '2026-12-07T02:15:00.000Z' }
+  const swap = (item) => swapChange(item, { to: 'Maria Santos', informed: false }, meta)
+
+  async function withItem(options) {
+    const ctx = setup(options)
+    ctx.stock.add(scan('m1', { user: 'Juan Dela Cruz' }))
+    await ctx.stock.sync()
+    return ctx
+  }
+
+  it('works offline, then reaches the sheet with the item’s new user', async () => {
+    const { stock, sheet, snap } = await withItem()
+    sheet.fail(err('Can’t reach the server.', { offline: true }))
+    expect(stock.replace(swap(snap().scans[0]))).toBe(true)
+    await stock.sync()
+    expect(snap().scans[0].user).toBe('Maria Santos')
+    expect(snap().replacements).toMatchObject([{ from: 'Juan Dela Cruz', to: 'Maria Santos' }])
+    expect(sheet.lines.size).toBe(0)
+
+    sheet.fail(null)
+    await stock.sync()
+    expect(sheet.rows.get('m1').user).toBe('Maria Santos')
+    expect(sheet.lines.get('log1')).toMatchObject({ from: 'Juan Dela Cruz', informed: 'no' })
+    expect(snap()).toMatchObject({ pending: 0, replacements: [{ id: 'log1' }] })
+  })
+
+  it('adds the new item, marks the old one, and dates the same line when it comes back', async () => {
+    const { stock, sheet, snap } = await withItem()
+    stock.replace(newItemChange(snap().scans[0], { details: scan('m2'), returned: false }, meta))
+    await stock.sync()
+    expect(sheet.rows.get('m2').user).toBe('Juan Dela Cruz')
+    expect(sheet.rows.get('m1')).toMatchObject({ condition: 'Defective', user: 'Juan Dela Cruz' })
+
+    const old = snap().scans.find((s) => s.id === 'm1')
+    stock.replace(returnChange(old, snap().replacements, '2026-12-09T00:00:00.000Z'))
+    await stock.sync()
+    expect(sheet.rows.get('m1').user).toBe('')
+    expect([...sheet.lines.values()]).toMatchObject([{ id: 'log1', kind: 'new', returnedAt: '2026-12-09T00:00:00.000Z' }])
+  })
+
+  it('sends nothing to a Code.gs that has no log', async () => {
+    const { stock, snap } = await withItem({ sheet: fakeSheet({ log: false }) })
+    expect(snap().canReplace).toBe(false)
+    expect(stock.replace(swap(snap().scans[0]))).toBe(false)
+    expect(snap()).toMatchObject({ pending: 0, scans: [{ user: 'Juan Dela Cruz' }] })
+  })
+
+  it('reloads a list saved by an older app, though its version is current', async () => {
+    // Code.gs was updated first, so the older app saved the new version without the log.
+    const storage = memoryStorage({ 'it-stock-sheet-v1': JSON.stringify({ items: [], version: '1' }) })
+    const { stock, snap } = setup({ storage })
+    expect(snap().canReplace).toBe(false)
+    await stock.sync()
+    expect(snap().canReplace).toBe(true)
+  })
+
+  it('keeps the log in this browser when there is no sheet', () => {
+    const storage = memoryStorage()
+    const stock = createLocalStock({ storage })
+    stock.add(scan('m1', { user: 'Juan Dela Cruz' }))
+    stock.replace(swap(stock.getSnapshot().scans[0]))
+    expect(createLocalStock({ storage }).getSnapshot()).toMatchObject({
+      scans: [{ id: 'm1', user: 'Maria Santos' }],
+      replacements: [{ id: 'log1', from: 'Juan Dela Cruz' }],
+    })
   })
 })
 

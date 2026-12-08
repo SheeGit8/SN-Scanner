@@ -31,6 +31,7 @@ const COLUMNS = [
   { key: 'category', label: 'Category', width: 140, get: (s) => tidyCategory(s.category), options: CATEGORIES },
   { key: 'name', label: 'Name', width: 200, get: itemName },
   { key: 'user', label: 'User', width: 180 },
+  { key: 'condition', label: 'Condition', width: 110, readOnly: true }, // changed with Replace, in the item's details
   { key: 'model', label: 'Model', width: 150 },
   { key: 'color', label: 'Color', width: 110 },
   { key: 'location', label: 'Location', width: 180 },

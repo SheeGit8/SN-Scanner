@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ArrowRightLeft,
   Camera,
   CameraOff,
   Check,
@@ -14,7 +15,8 @@ import {
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Field, Input } from './ui.jsx'
 import { PageHeader } from './Layout.jsx'
 import ScanForm from './ScanForm.jsx'
-import { makeId, savePrefs } from '../storage.js'
+import { itemName, makeId, savePrefs } from '../storage.js'
+import { newItemChange } from '../replacements.js'
 import { drafts } from '../drafts.js'
 import { createRepeatGate, extractField, extractSerial, getWorker, recognize } from '../ocr.js'
 import { eraseBoxes } from '../preprocess.js'
@@ -102,12 +104,21 @@ function openPending(setPending, next) {
   setPending(next)
 }
 
-export default function Scanner({ scans, onSave, onHistory }) {
+/**
+ * `replacing` is the item being replaced with a new one, or null: the next scan becomes the new item.
+ * `paused` stops live scanning while a dialog from outside this page is open over it.
+ */
+export default function Scanner({ scans, replacing, paused, onSave, onReplace, onSwap, onCancelReplace, onHistory }) {
   const videoRef = useRef(null)
   const canvasRef = useRef(null)
   const [restored] = useState(restoredPending)
   // Scanning stays paused while the form is open, including one restored from a draft.
   const pausedRef = useRef(!!restored)
+  // What the camera loop needs from the latest render.
+  const latestRef = useRef({ paused, replacingId: replacing?.id })
+  useEffect(() => {
+    latestRef.current = { paused, replacingId: replacing?.id }
+  }, [paused, replacing?.id])
   const announcedRef = useRef(false)
   // Keeps a label that is still in view from re-opening the dialog after Save/Discard.
   const [gate] = useState(() => createRepeatGate(2))
@@ -121,12 +132,12 @@ export default function Scanner({ scans, onSave, onHistory }) {
   /** OCRs the current frame. Returns true when a serial was found and the dialog opened. */
   const readOnce = useCallback(async ({ ignoreRepeat = false } = {}) => {
     const video = videoRef.current
-    if (!video || video.readyState < 2) return false
+    if (!video || video.readyState < 2 || latestRef.current.paused) return false
     canvasRef.current ??= document.createElement('canvas')
     if (!grabFrame(video, canvasRef.current)) return false
 
     const text = await recognize(canvasRef.current)
-    if (pausedRef.current) return false
+    if (pausedRef.current || latestRef.current.paused) return false
     const serial = extractSerial(text)
     const fresh = gate.accept(serial)
     if (!serial || (!fresh && !ignoreRepeat)) return false
@@ -140,6 +151,7 @@ export default function Scanner({ scans, onSave, onHistory }) {
       model: extractField(text, ['model', 'model no', 'mdl']) ?? '',
       color: extractField(text, ['color', 'colour']) ?? '',
       source: 'camera',
+      replacingId: latestRef.current.replacingId,
     })
     return true
   }, [gate])
@@ -235,17 +247,23 @@ export default function Scanner({ scans, onSave, onHistory }) {
     if (!value) return
     pausedRef.current = true
     setStatus((s) => (s === 'live' ? 'paused' : s))
-    openPending(setPending, { id: makeId(), serial: value, model: '', color: '', source: 'manual' })
+    openPending(setPending, { id: makeId(), serial: value, model: '', color: '', source: 'manual', replacingId: replacing?.id })
     setManual('')
   }
 
-  function handleSave(details) {
-    onSave({
-      id: makeId(),
-      source: pending.source,
-      scannedAt: new Date().toISOString(),
-      ...details,
-    })
+  function handleSave({ returned, stock, ...details }) {
+    const scan = { id: makeId(), source: pending.source, scannedAt: new Date().toISOString(), ...details }
+    if (pending.replacingId) {
+      const old = scans.find((s) => s.id === pending.replacingId)
+      // Not saved (the app has said why): keep the form open.
+      if (!old || !onReplace(newItemChange(old, { details: scan, stock, returned }))) return
+      toast(`Saved ${details.serial} as ${old.user}’s new item. ${returned ? 'The defective one is back with IT.' : 'The defective one isn’t returned yet.'}`)
+      setSavedCount((n) => n + 1)
+      resume(pending.serial)
+      onCancelReplace()
+      return
+    }
+    onSave(scan)
     savePrefs({ name: details.name, category: details.category, location: details.location })
     setSavedCount((n) => n + 1)
     toast(`Saved ${details.serial}${details.name ? ` · ${details.name}` : ''}.`)
@@ -284,6 +302,19 @@ export default function Scanner({ scans, onSave, onHistory }) {
           </Button>
         }
       />
+
+      {replacing && (
+        <div role="status" className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-lg border border-info-border bg-info-bg px-4 py-3 text-sm text-info">
+          <ArrowRightLeft className="size-4 shrink-0" aria-hidden="true" />
+          <div className="grid min-w-0 flex-1 gap-0.5">
+            <p className="font-medium">Scan or type the new item for {replacing.user}</p>
+            <p className="break-words">Replacing {[itemName(replacing), replacing.serial].filter(Boolean).join(' · ') || 'the old item'}</p>
+          </div>
+          <Button variant="outline" size="sm" className="text-foreground" onClick={onCancelReplace}>
+            Cancel
+          </Button>
+        </div>
+      )}
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,34rem)_minmax(0,1fr)]">
         <div className="grid gap-3">
@@ -429,6 +460,10 @@ export default function Scanner({ scans, onSave, onHistory }) {
           onSave={handleSave}
           onDiscard={() => resume(pending.serial)}
           onChange={(values) => drafts.update('scanner', pending.id, values)}
+          onReplace={(item, to) => {
+            resume(pending.serial)
+            onSwap(item, { to, fromScan: true })
+          }}
         />
       )}
     </div>

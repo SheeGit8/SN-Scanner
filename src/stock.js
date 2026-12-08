@@ -12,9 +12,10 @@ import { useSyncExternalStore } from 'react'
 import { PASSWORD_KEY, call, checkPassword, hasPassword, isRemote, setPassword } from './lib/api.js'
 import { deletePhotos, getPhoto } from './photos.js'
 import { SCANS_KEY, itemName, makeId } from './storage.js'
-import { applyOps, itemForSheet, queueOp, removeSent, sortNewestFirst, takeBatch } from './sync.js'
+import { applyOps, applyReplacements, itemForSheet, queueOp, removeSent, sortNewestFirst, takeBatch } from './sync.js'
 
-const SHEET_KEY = 'it-stock-sheet-v1' // the sheet's last copy: { items, version }
+const SHEET_KEY = 'it-stock-sheet-v1' // the sheet's last copy: { items, version, replacements }
+const REPLACEMENTS_KEY = 'it-stock-replacements-v1' // the log when there is no sheet (development)
 const OUTBOX_KEY = 'it-stock-outbox-v1' // changes the sheet doesn't have yet
 
 export const POLL_MS = 45_000
@@ -22,7 +23,7 @@ const SEND_DELAY_MS = 300 // lets a quick run of edits go in one request
 const MAX_RETRY_MS = 120_000
 
 /** Fields people can change after a scan is saved. */
-export const EDIT_KEYS = ['serial', 'category', 'name', 'user', 'model', 'color', 'location', 'note']
+export const EDIT_KEYS = ['serial', 'category', 'name', 'user', 'condition', 'model', 'color', 'location', 'note']
 // What a Code.gs from before Category stored. It didn't list its fields.
 const FIRST_FIELDS = ['serial', 'name', 'user', 'model', 'color', 'location', 'note']
 
@@ -68,6 +69,7 @@ function listeners() {
 function toServer(o) {
   if (o.op === 'add') return { op: 'add', id: o.id, item: itemForSheet(o.item) }
   if (o.op === 'update') return { op: 'update', id: o.id, patch: o.patch }
+  if (o.op === 'replace') return { op: 'replace', id: o.id, entry: o.entry }
   return { op: o.op, id: o.id }
 }
 
@@ -107,16 +109,33 @@ export function createStockSync({
   const early = []
   let notify = (...args) => early.push(args)
 
-  let shown = { sheet: undefined, outbox: undefined, scans: [] }
+  let shown = { sheet: undefined, outbox: undefined, scans: [], replacements: [] }
   const scansNow = () => {
     if (shown.sheet !== sheet || shown.outbox !== outbox) {
-      shown = { sheet, outbox, scans: sortNewestFirst(applyOps(sheet?.items ?? [], outbox)) }
+      shown = {
+        sheet,
+        outbox,
+        scans: sortNewestFirst(applyOps(sheet?.items ?? [], outbox)),
+        replacements: applyReplacements(sheet?.replacements ?? [], outbox),
+      }
     }
     return shown.scans
   }
+  // An older Code.gs has no replacements log. It would drop the lines without an error, so none are sent.
+  const canReplace = () => !!sheet?.replacements
   let snap
   const emit = () => {
-    snap = { mode: 'remote', scans: scansNow(), loaded: !!sheet, state, error, pending: outbox.length }
+    const scans = scansNow()
+    snap = {
+      mode: 'remote',
+      scans,
+      replacements: shown.replacements,
+      canReplace: canReplace(),
+      loaded: !!sheet,
+      state,
+      error,
+      pending: outbox.length,
+    }
     subs.emit()
   }
   emit()
@@ -152,10 +171,10 @@ export function createStockSync({
     queue(ops)
   }
 
-  /** Sends only the fields that really changed, so it can't undo someone else's edit to another field. */
-  function update(id, patch) {
+  /** The update op for the fields that really changed, so it can't undo someone else's edit to another field. */
+  function updateOps(id, patch) {
     const current = scansNow().find((s) => s.id === id)
-    if (!current) return
+    if (!current) return []
     const changed = {}
     for (const key of EDIT_KEYS) {
       if (!(key in patch)) continue
@@ -163,7 +182,20 @@ export function createStockSync({
       const after = String(patch[key] ?? '')
       if (after !== String(before)) changed[key] = after
     }
-    if (Object.keys(changed).length) queue([{ op: 'update', id, patch: changed }])
+    return Object.keys(changed).length ? [{ op: 'update', id, patch: changed }] : []
+  }
+
+  const update = (id, patch) => queue(updateOps(id, patch))
+
+  /** Saves a replacement (a change from replacements.js) in one go. False when the sheet can't store it. */
+  function replace({ add: item, updates, entry }) {
+    if (!canReplace()) return false
+    queue([
+      ...(item ? [{ op: 'add', id: item.id, item: itemForSheet(item) }] : []),
+      ...updates.flatMap(({ id, patch }) => updateOps(id, patch)),
+      ...(entry ? [{ op: 'replace', id: entry.id, entry }] : []),
+    ])
+    return true
   }
 
   function remove(ids) {
@@ -216,7 +248,7 @@ export function createStockSync({
     if (locked) return // logged out while the request was on its way: don't keep the list
     warnIfOldScript(next)
     const before = sheet?.items ?? []
-    sheet = { items: next.items, version: next.version }
+    sheet = { items: next.items, version: next.version, replacements: next.replacements ?? null }
     sheetGen++
     store.write(SHEET_KEY, sheet)
     // Items someone deleted: drop the copies of their photos kept on this device.
@@ -265,7 +297,8 @@ export function createStockSync({
   /** Loads the list when it changed in the sheet (or was never loaded). */
   async function pull() {
     const gen = sheetGen
-    if (sheet) {
+    // A copy saved by an app from before replacements lacks the log, even if its version is current.
+    if (sheet && sheet.replacements !== undefined) {
       const version = await api('getVersion')
       if (version === sheet.version) return
     }
@@ -414,6 +447,7 @@ export function createStockSync({
     getSnapshot: () => snap,
     add,
     update,
+    replace,
     remove,
     sync,
     login,
@@ -432,7 +466,7 @@ export function createLocalStock({ storage = globalThis.localStorage, forgetPhot
   const store = reader(storage)
   const subs = listeners()
   let scans = store.read(SCANS_KEY, [])
-  let snap = { mode: 'local', scans, loaded: true, state: 'ok', error: '', pending: 0 }
+  let snap = { mode: 'local', scans, replacements: store.read(REPLACEMENTS_KEY, []), canReplace: true, loaded: true, state: 'ok', error: '', pending: 0 }
 
   const set = (next) => {
     scans = next
@@ -446,6 +480,13 @@ export function createLocalStock({ storage = globalThis.localStorage, forgetPhot
     getSnapshot: () => snap,
     add: (scan) => set([scan, ...scans]),
     update: (id, patch) => set(scans.map((s) => (s.id === id ? { ...s, ...patch } : s))),
+    replace({ add, updates, entry }) {
+      const replacements = entry ? applyReplacements(snap.replacements, [{ op: 'replace', id: entry.id, entry }]) : snap.replacements
+      store.write(REPLACEMENTS_KEY, replacements)
+      snap = { ...snap, replacements }
+      set(applyOps(add ? [add, ...scans] : scans, updates.map((u) => ({ op: 'update', ...u }))))
+      return true
+    },
     remove(ids) {
       const gone = new Set(ids)
       const withPhoto = scans.filter((s) => s.hasPhoto && gone.has(s.id)).map((s) => s.id)
@@ -487,7 +528,7 @@ export const stock = isRemote
     })
   : createLocalStock({ forgetPhotos: deletePhotos })
 
-/** The current list and sync status: { mode, scans, loaded, state, error, pending }. */
+/** The current list and sync status: { mode, scans, replacements, canReplace, loaded, state, error, pending }. */
 export function useStock() {
   return useSyncExternalStore(stock.subscribe, stock.getSnapshot)
 }
